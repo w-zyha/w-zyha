@@ -1,0 +1,1211 @@
+-- ============================================================
+--  Auto Farm UI Library v3  (LocalScript / StarterPlayerScripts / Executor)
+--
+--  Library:CreateWindow({
+--      Name, Title, Size, Border, ToggleKey, Accent,
+--      Logo       = "➤" | 123456 | "rbxassetid://123" | "logo.png" | "https://.../logo.png",
+--      LogoColor  = Color3,
+--      Background = "bg.png" | "bg.webm" | "https://.../bg.webm"
+--                 | { Source = "bg.webm", Dim = 0.5 }                 -- video / ảnh
+--                 | { Frames = "bg_frames", FPS = 12, Dim = 0.5 },    -- thư mục ảnh frame (thay GIF)
+--      Sound      = true,  Volume = 1,
+--      Sounds     = { Click = "click.mp3" | 123456 | false, Toggle=..., ToggleOff=..., Tab=...,
+--                     Dropdown=..., Slider=..., Notify=..., Open=..., Close=... },
+--  })
+--  Tab     = Window:CreateTab("Auto Farm")
+--  Section = Tab:CreateSection("Auto Farm", "Left" | "Right")
+--  Section:AddToggle / AddDropdown / AddButton / AddSlider / AddTextbox / AddKeybind / AddLabel
+--
+--  Window:Notify({ Title, Content, Duration, Type = "Info"|"Success"|"Warning"|"Error" })
+--  Window:SetBackground(cfg|nil)      Window:SetSound(name, src)
+--  Window:SetSoundEnabled(bool)       Window:SetVolume(0..1)
+--  Window:SaveConfig(name) | LoadConfig(name) | Toggle(bool) | Minimize()
+--  Window:SetToggleKey(KeyCode) | SelectTab(name) | Destroy() | Window.State[flag]
+--
+--  Ghi chú: Roblox KHÔNG đọc được .gif. Dùng .webm/.mp4 (video lặp) hoặc thư mục frame_1.png, frame_2.png...
+--  File ngoài cần executor có writefile / isfile / getcustomasset (workspace của executor).
+-- ============================================================
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local ContentProvider = game:GetService("ContentProvider")
+local player = Players.LocalPlayer
+
+local BLUE = Color3.fromRGB(30, 144, 255)
+local ROW = Color3.fromRGB(43, 43, 43)
+local ROW_HOVER = Color3.fromRGB(54, 54, 54)
+local DIM = Color3.fromRGB(111, 111, 111)
+local WHITE = Color3.fromRGB(255, 255, 255)
+local BG = Color3.fromRGB(31, 31, 31)
+local FONT = Enum.Font.GothamBold
+
+local TAB_ON = Color3.fromRGB(189, 189, 189)
+local TAB_OFF = Color3.fromRGB(46, 46, 46)
+local TAB_OFF_HOVER = Color3.fromRGB(62, 62, 62)
+local TXT_ON = Color3.fromRGB(26, 26, 26)
+
+-- ========== tiện ích ==========
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	if parent then o.Parent = parent end
+	return o
+end
+
+local function corner(o, r)
+	new("UICorner", { CornerRadius = UDim.new(0, r or 3) }, o)
+end
+
+local function tw(o, t, props, style, dir)
+	local tween = TweenService:Create(o, TweenInfo.new(t, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props)
+	tween:Play()
+	return tween
+end
+
+local function lighten(c, a) return c:Lerp(WHITE, a or 0.2) end
+local function darken(c, a) return c:Lerp(Color3.new(0, 0, 0), a or 0.25) end
+
+local orders = setmetatable({}, { __mode = "k" })
+local function nextOrder(p)
+	orders[p] = (orders[p] or 0) + 1
+	return orders[p]
+end
+
+local function isPress(i)
+	return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+end
+local function isMove(i)
+	return i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch
+end
+
+-- ========== file ngoài / asset ==========
+local getAsset = getcustomasset or getsynasset
+local hasFS = typeof(writefile) == "function" and typeof(isfile) == "function" and getAsset ~= nil
+
+local IMG_EXT = { png = true, jpg = true, jpeg = true, webp = true, bmp = true, gif = true }
+
+local function extOf(s)
+	return type(s) == "string" and (s:match("%.(%w+)$") or s:match("%.(%w+)%?")) and (s:match("%.(%w+)$") or s:match("%.(%w+)%?")):lower() or nil
+end
+
+local function isImageSrc(s)
+	if type(s) == "number" then return true end
+	if type(s) ~= "string" then return false end
+	if s:find("rbxasset") or s:match("^https?://") then return true end
+	local e = extOf(s)
+	return e ~= nil and IMG_EXT[e] == true
+end
+
+-- trả về chuỗi asset dùng được trong Roblox (rbxassetid:// hoặc rbxasset://...) hoặc nil
+local function resolveAsset(src)
+	if src == nil or src == false then return nil end
+	if type(src) == "number" then return "rbxassetid://" .. src end
+	if type(src) ~= "string" then return nil end
+	if src:find("rbxasset") then return src end
+	local ok, res = pcall(function()
+		if src:match("^https?://") then
+			if not hasFS then return nil end
+			local clean = src:gsub("[^%w]", "_")
+			if #clean > 70 then clean = clean:sub(-70) end
+			local name = "UILib_" .. clean .. "." .. (extOf(src) or "bin")
+			if not isfile(name) then writefile(name, game:HttpGet(src)) end
+			return getAsset(name)
+		end
+		if hasFS and isfile(src) then return getAsset(src) end
+		return nil
+	end)
+	return ok and res or nil
+end
+
+-- tạo logo: chữ/emoji -> TextButton, ảnh/file -> ImageButton
+local function makeLogo(logo, color, props, parent)
+	local asset = isImageSrc(logo) and resolveAsset(logo) or nil
+	local o
+	if asset then
+		o = new("ImageButton", { Image = asset, ImageColor3 = WHITE, BackgroundTransparency = 1, AutoButtonColor = false, ScaleType = Enum.ScaleType.Fit }, parent)
+	else
+		local txt = (type(logo) == "string" and not isImageSrc(logo)) and logo or "➤"
+		o = new("TextButton", { Text = txt, TextColor3 = color, Font = FONT, TextScaled = true, BackgroundTransparency = 1, AutoButtonColor = false }, parent)
+	end
+	for k, v in pairs(props) do o[k] = v end
+	return o
+end
+
+-- ========== âm thanh mặc định (đổi bằng opts.Sounds / Window:SetSound) ==========
+local DEFAULT_SOUND = "rbxassetid://6895079853"
+local SOUND_DEFAULTS = {
+	Click     = { id = DEFAULT_SOUND, speed = 1.00, vol = 0.50 },
+	Toggle    = { id = DEFAULT_SOUND, speed = 1.25, vol = 0.45 },
+	ToggleOff = { id = DEFAULT_SOUND, speed = 0.85, vol = 0.45 },
+	Tab       = { id = DEFAULT_SOUND, speed = 1.40, vol = 0.40 },
+	Dropdown  = { id = DEFAULT_SOUND, speed = 1.10, vol = 0.40 },
+	Slider    = { id = DEFAULT_SOUND, speed = 1.80, vol = 0.18 },
+	Notify    = { id = DEFAULT_SOUND, speed = 0.70, vol = 0.60 },
+	Open      = { id = DEFAULT_SOUND, speed = 1.15, vol = 0.50 },
+	Close     = { id = DEFAULT_SOUND, speed = 0.80, vol = 0.50 },
+}
+
+local NOTIFY_TYPES = {
+	Info    = { icon = "ℹ" },
+	Success = { icon = "✔", color = Color3.fromRGB(70, 220, 110) },
+	Warning = { icon = "⚠", color = Color3.fromRGB(255, 190, 60) },
+	Error   = { icon = "✖", color = Color3.fromRGB(255, 80, 80) },
+}
+
+local Library = {}
+
+-- ============================================================
+--  CreateWindow
+-- ============================================================
+function Library:CreateWindow(opts)
+	opts = opts or {}
+	local NAME = opts.Name or "AutoFarmUI"
+	local TITLE = opts.Title or NAME
+	local BORDER = opts.Border or 25
+	local SIZE = opts.Size or Vector2.new(480, 560)
+	local TOGGLE_KEY = opts.ToggleKey or Enum.KeyCode.RightShift
+	local LOGO = opts.Logo or "➤"
+	local LOGO_COLOR = opts.LogoColor or Color3.fromRGB(42, 161, 255)
+	if opts.Accent then BLUE = opts.Accent end
+
+	local old = player.PlayerGui:FindFirstChild(NAME)
+	if old then old:Destroy() end
+
+	local Window = { State = {} }
+	local State = Window.State
+	local Objects = {}
+	local searchable = {}
+	local tabs, pages, tabIndex = {}, {}, {}
+	local tabCount = 0
+	local current
+	local conns = {}
+	local binding = false
+
+	local function bind(signal, fn)
+		local c = signal:Connect(fn)
+		table.insert(conns, c)
+		return c
+	end
+
+	-- ---------- cửa sổ ----------
+	local gui = new("ScreenGui", { Name = NAME, ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 50 }, player.PlayerGui)
+
+	-- ---------- âm thanh ----------
+	local soundsOn = opts.Sound ~= false
+	local masterVol = opts.Volume or 1
+	local sounds = {}
+	local customSounds = opts.Sounds or {}
+
+	local function buildSound(name, src)
+		if sounds[name] then sounds[name].inst:Destroy() sounds[name] = nil end
+		local cfg = SOUND_DEFAULTS[name]
+		if not cfg then return end
+		local custom = src ~= nil
+		if src == nil then src = cfg.id end
+		local id = resolveAsset(src)
+		if not id then return end
+		sounds[name] = {
+			inst = new("Sound", { Name = name, SoundId = id, PlaybackSpeed = custom and 1 or cfg.speed }, gui),
+			vol = cfg.vol,
+		}
+	end
+	for name in pairs(SOUND_DEFAULTS) do buildSound(name, customSounds[name]) end
+
+	local function play(name)
+		if not soundsOn then return end
+		local s = sounds[name]
+		if s then
+			s.inst.Volume = s.vol * masterVol
+			s.inst:Play()
+		end
+	end
+	function Window:SetSound(name, src) buildSound(name, src == nil and false or src) end
+	function Window:SetSoundEnabled(v) soundsOn = v and true or false end
+	function Window:SetVolume(v) masterVol = math.clamp(v or 1, 0, 2) end
+
+	local outer = new("CanvasGroup", {
+		Size = UDim2.fromOffset(SIZE.X + BORDER * 2, SIZE.Y + BORDER * 2),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		BackgroundColor3 = BG,
+		BorderSizePixel = 0,
+		GroupTransparency = 1,
+		Active = true,
+	}, gui)
+	corner(outer, 12)
+	local outerScale = new("UIScale", { Scale = 0.85 }, outer)
+	local outerStroke = new("UIStroke", { Color = BLUE, Thickness = 1.5, Transparency = 0.55, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, outer)
+	local strokeGrad = new("UIGradient", {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, BG), ColorSequenceKeypoint.new(0.5, WHITE), ColorSequenceKeypoint.new(1, BG),
+		}),
+	}, outerStroke)
+	task.spawn(function()
+		while gui.Parent do
+			strokeGrad.Rotation = (strokeGrad.Rotation + 1) % 360
+			task.wait(0.03)
+		end
+	end)
+
+	local win = new("Frame", {
+		Size = UDim2.fromOffset(SIZE.X, SIZE.Y),
+		Position = UDim2.fromOffset(BORDER, BORDER),
+		BackgroundColor3 = BG,
+		BorderSizePixel = 0,
+		Active = true,
+		ClipsDescendants = true,
+	}, outer)
+	corner(win, 6)
+
+	-- ---------- nền (ảnh / video / frames) ----------
+	local bgHolder = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 0 }, win)
+	local bgDim = new("Frame", {
+		Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1,
+		BorderSizePixel = 0, ZIndex = 0, Active = false,
+	}, win)
+
+	-- ---------- bong bóng logo khi thu nhỏ ----------
+	local bubble = new("Frame", {
+		Size = UDim2.fromOffset(64, 64), Position = UDim2.new(0, 24, 0.5, -32), BackgroundColor3 = Color3.fromRGB(10, 10, 12),
+		Visible = true, Active = true,
+	}, gui)
+	corner(bubble, 12)
+	new("UIStroke", { Color = Color3.fromRGB(45, 45, 50), Thickness = 1 }, bubble)
+	local bubbleScale = new("UIScale", { Scale = 1 }, bubble)
+
+	local bubbleLogo = new("TextButton", {
+		Size = UDim2.new(1, -8, 0, 24), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.55),
+		BackgroundTransparency = 1, AutoButtonColor = false, Text = "CLOSE", Font = Enum.Font.GothamBlack,
+		TextScaled = true, TextColor3 = WHITE,
+	}, bubble)
+	new("UITextSizeConstraint", { MaxTextSize = 16 }, bubbleLogo)
+	new("UIGradient", { Color = ColorSequence.new(WHITE, Color3.fromRGB(150, 190, 255)), Rotation = 0 }, bubbleLogo)
+
+	local dot = new("Frame", {
+		Size = UDim2.fromOffset(12, 12), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -4, 0, 4),
+		BackgroundColor3 = Color3.fromRGB(70, 220, 110), BorderSizePixel = 0, ZIndex = 3,
+	}, bubble)
+	corner(dot, 6)
+	new("UIStroke", { Color = Color3.fromRGB(10, 10, 12), Thickness = 2 }, dot)
+
+	local function paintBubble(isOpen)
+		bubbleLogo.Text = isOpen and "CLOSE" or "OPEN"
+		tw(dot, 0.2, { BackgroundColor3 = isOpen and Color3.fromRGB(70, 220, 110) or Color3.fromRGB(255, 70, 70) })
+	end
+
+	local opened = true
+	function Window:Toggle(v)
+		if v == nil then v = not opened end
+		opened = v
+		play(v and "Open" or "Close")
+		bubbleScale.Scale = 0.85
+		tw(bubbleScale, 0.3, { Scale = 1 }, Enum.EasingStyle.Back)
+		paintBubble(v)
+		if v then
+			outer.Visible = true
+			tw(outerScale, 0.3, { Scale = 1 }, Enum.EasingStyle.Back)
+			tw(outer, 0.22, { GroupTransparency = 0 })
+		else
+			tw(outerScale, 0.2, { Scale = 0.88 }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+			local t = tw(outer, 0.2, { GroupTransparency = 1 })
+			t.Completed:Connect(function()
+				if not opened then outer.Visible = false end
+			end)
+		end
+	end
+	function Window:Minimize() Window:Toggle(false) end
+
+	do
+		local dragging, moved, startPos, startInput
+		local function begin(i)
+			if isPress(i) then dragging, moved, startPos, startInput = true, false, bubble.Position, i.Position end
+		end
+		bubble.InputBegan:Connect(begin)
+		bubbleLogo.InputBegan:Connect(begin)
+		bind(UIS.InputChanged, function(i)
+			if dragging and isMove(i) then
+				local d = i.Position - startInput
+				if d.Magnitude > 4 then moved = true end
+				bubble.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end)
+		bind(UIS.InputEnded, function(i)
+			if dragging and isPress(i) then
+				dragging = false
+				if not moved then Window:Toggle() end
+			end
+		end)
+		bubbleLogo.MouseEnter:Connect(function() tw(bubbleLogo, 0.2, { Rotation = 20 }) end)
+		bubbleLogo.MouseLeave:Connect(function() tw(bubbleLogo, 0.2, { Rotation = 0 }) end)
+	end
+
+	bind(UIS.InputBegan, function(i, gp)
+		if not gp and not binding and i.KeyCode == TOGGLE_KEY then Window:Toggle() end
+	end)
+	function Window:SetToggleKey(k) TOGGLE_KEY = k end
+
+	function Window:Destroy()
+		for _, c in ipairs(conns) do c:Disconnect() end
+		gui:Destroy()
+	end
+
+	-- kéo thả bằng thanh trên cùng
+	local top = new("Frame", { Size = UDim2.new(1, 0, 0, 52), BackgroundTransparency = 1 }, win)
+	do
+		local dragging, startPos, startInput
+		top.InputBegan:Connect(function(i)
+			if isPress(i) then dragging, startPos, startInput = true, outer.Position, i.Position end
+		end)
+		bind(UIS.InputChanged, function(i)
+			if dragging and isMove(i) then
+				local d = i.Position - startInput
+				outer.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end)
+		bind(UIS.InputEnded, function(i)
+			if isPress(i) then dragging = false end
+		end)
+	end
+
+	-- ---------- logo (bấm để thu nhỏ) ----------
+	local logo = makeLogo(LOGO, LOGO_COLOR, {
+		Size = UDim2.fromOffset(30, 30), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(27, 26),
+	}, top)
+	local logoScale = new("UIScale", { Scale = 1 }, logo)
+
+	local tip = new("TextLabel", {
+		AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 24), Position = UDim2.fromOffset(BORDER + 6, BORDER + 46),
+		BackgroundColor3 = Color3.fromRGB(20, 20, 20), Text = TITLE .. "  •  click để thu nhỏ", TextColor3 = WHITE,
+		Font = FONT, TextSize = 12, Visible = false, ZIndex = 20,
+	}, outer)
+	new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, tip)
+	corner(tip, 4)
+	new("UIStroke", { Color = BLUE, Transparency = 0.4 }, tip)
+
+	logo.MouseEnter:Connect(function()
+		tw(logo, 0.25, { Rotation = 15 }, Enum.EasingStyle.Back)
+		tw(logoScale, 0.25, { Scale = 1.15 }, Enum.EasingStyle.Back)
+		tip.Visible = true
+	end)
+	logo.MouseLeave:Connect(function()
+		tw(logo, 0.25, { Rotation = 0 })
+		tw(logoScale, 0.25, { Scale = 1 })
+		tip.Visible = false
+	end)
+	logo.MouseButton1Click:Connect(function()
+		tip.Visible = false
+		Window:Minimize()
+	end)
+
+	-- ---------- thanh tab (có "viên thuốc" trượt theo tab đang chọn) ----------
+	local tabHolder = new("ScrollingFrame", {
+		Size = UDim2.new(1, -96, 0, 34), Position = UDim2.fromOffset(64, 9), BackgroundTransparency = 1,
+		BorderSizePixel = 0, ScrollBarThickness = 0, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.X,
+		ScrollingDirection = Enum.ScrollingDirection.X, ClipsDescendants = true,
+	}, top)
+	local tabList = new("Frame", { Size = UDim2.new(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1, ZIndex = 2 }, tabHolder)
+	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, tabList)
+	local pill = new("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = TAB_ON, BorderSizePixel = 0, ZIndex = 1 }, tabHolder)
+	corner(pill, 5)
+
+	local function scrollTabsTo(x)
+		local s = outerScale.Scale
+		local maxX = math.max(0, (tabHolder.AbsoluteCanvasSize.X - tabHolder.AbsoluteSize.X) / s)
+		tw(tabHolder, 0.25, { CanvasPosition = Vector2.new(math.clamp(x, 0, maxX), 0) })
+	end
+
+	local function movePill(animated)
+		local b = current and tabs[current]
+		if not b then return end
+		local s = outerScale.Scale
+		local x = (b.AbsolutePosition.X - tabList.AbsolutePosition.X) / s
+		local w = b.AbsoluteSize.X / s
+		if w <= 0 then return end
+		local goal = { Position = UDim2.fromOffset(x, 0), Size = UDim2.new(0, w, 1, 0) }
+		if animated then
+			tw(pill, 0.35, goal, Enum.EasingStyle.Quint)
+		else
+			pill.Position, pill.Size = goal.Position, goal.Size
+		end
+	end
+
+	local function ensureVisible(b)
+		local s = outerScale.Scale
+		local left = (b.AbsolutePosition.X - tabList.AbsolutePosition.X) / s
+		local right = left + b.AbsoluteSize.X / s
+		local view = tabHolder.AbsoluteSize.X / s
+		local cx = tabHolder.CanvasPosition.X
+		if left < cx then
+			scrollTabsTo(left - 4)
+		elseif right > cx + view then
+			scrollTabsTo(right - view + 4)
+		end
+	end
+
+	local function arrow(pos, text, dir)
+		local a = new("TextButton", {
+			Size = UDim2.fromOffset(18, 34), Position = pos, BackgroundTransparency = 1,
+			Text = text, TextColor3 = WHITE, TextSize = 14, Font = FONT, AutoButtonColor = false,
+		}, top)
+		a.MouseEnter:Connect(function() tw(a, 0.15, { TextColor3 = BLUE, TextSize = 17 }) end)
+		a.MouseLeave:Connect(function() tw(a, 0.15, { TextColor3 = WHITE, TextSize = 14 }) end)
+		a.MouseButton1Click:Connect(function()
+			play("Click")
+			scrollTabsTo(tabHolder.CanvasPosition.X + dir * 120)
+		end)
+	end
+	arrow(UDim2.fromOffset(44, 9), "◀", -1)
+	arrow(UDim2.new(1, -28, 0, 9), "▶", 1)
+
+	local content = new("Frame", {
+		Size = UDim2.new(1, 0, 1, -106), Position = UDim2.fromOffset(0, 106), BackgroundTransparency = 1, ClipsDescendants = true,
+	}, win)
+
+	local function selectTab(name, silent)
+		if current == name or not pages[name] then return end
+		local prev = current
+		current = name
+		if not silent then play("Tab") end
+		for n, b in pairs(tabs) do
+			local on = n == name
+			tw(b, 0.2, { BackgroundTransparency = on and 1 or 0, TextColor3 = on and TXT_ON or WHITE })
+		end
+		movePill(prev ~= nil)
+		if tabs[name] then ensureVisible(tabs[name]) end
+
+		local dir = (prev and tabIndex[name] < tabIndex[prev]) and -1 or 1
+		if prev then
+			local p = pages[prev]
+			tw(p, 0.15, { GroupTransparency = 1, Position = UDim2.fromOffset(-30 * dir, 0) })
+			task.delay(0.15, function()
+				if current ~= prev then p.Visible = false end
+			end)
+		end
+		local np = pages[name]
+		np.Visible = true
+		np.GroupTransparency = 1
+		np.Position = UDim2.fromOffset(40 * dir, 0)
+		tw(np, 0.32, { GroupTransparency = 0, Position = UDim2.fromOffset(0, 0) }, Enum.EasingStyle.Quint)
+	end
+	function Window:SelectTab(name) selectTab(name) end
+
+	-- ---------- ô tìm kiếm ----------
+	local searchBox = new("Frame", { Size = UDim2.new(1, -20, 0, 38), Position = UDim2.fromOffset(10, 58), BackgroundColor3 = Color3.fromRGB(22, 22, 22) }, win)
+	corner(searchBox, 6)
+	local searchStroke = new("UIStroke", { Color = Color3.fromRGB(61, 61, 61), ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, searchBox)
+	new("TextLabel", { Size = UDim2.fromOffset(28, 38), Position = UDim2.fromOffset(8, 0), BackgroundTransparency = 1, Text = "🔍", TextSize = 16, TextColor3 = WHITE }, searchBox)
+	local search = new("TextBox", {
+		Size = UDim2.new(1, -48, 1, 0), Position = UDim2.fromOffset(40, 0), BackgroundTransparency = 1,
+		PlaceholderText = "Search", PlaceholderColor3 = WHITE, Text = "", TextColor3 = WHITE,
+		Font = FONT, TextSize = 15, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false,
+	}, searchBox)
+	search.Focused:Connect(function() tw(searchStroke, 0.2, { Color = BLUE }) end)
+	search.FocusLost:Connect(function() tw(searchStroke, 0.2, { Color = Color3.fromRGB(61, 61, 61) }) end)
+	search:GetPropertyChangedSignal("Text"):Connect(function()
+		local q = search.Text:lower()
+		for _, item in ipairs(searchable) do
+			item.row.Visible = q == "" or item.name:lower():find(q, 1, true) ~= nil
+		end
+	end)
+
+	-- ---------- thông báo (trượt vào từ phải, có loại, click để tắt) ----------
+	local notifyHolder = new("Frame", {
+		Size = UDim2.fromOffset(260, 500), AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -16, 1, -16),
+		BackgroundTransparency = 1,
+	}, gui)
+	new("UIListLayout", { Padding = UDim.new(0, 8), VerticalAlignment = Enum.VerticalAlignment.Bottom, SortOrder = Enum.SortOrder.LayoutOrder }, notifyHolder)
+
+	function Window:Notify(o)
+		o = o or {}
+		local dur = o.Duration or 3.5
+		local kind = NOTIFY_TYPES[o.Type or "Info"] or NOTIFY_TYPES.Info
+		local color = kind.color or BLUE
+
+		local wrapper = new("Frame", { Size = UDim2.new(1, 0, 0, 0), BackgroundTransparency = 1, LayoutOrder = nextOrder(notifyHolder) }, notifyHolder)
+		local card = new("TextButton", {
+			Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Position = UDim2.fromOffset(300, 0),
+			BackgroundColor3 = Color3.fromRGB(26, 26, 26), AutoButtonColor = false, Text = "", BorderSizePixel = 0,
+		}, wrapper)
+		corner(card, 6)
+		new("UIStroke", { Color = color, Transparency = 0.45 }, card)
+		new("UIPadding", { PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 8) }, card)
+		new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, card)
+		new("TextLabel", {
+			Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Text = kind.icon .. "  " .. (o.Title or TITLE), TextColor3 = color,
+			Font = FONT, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 1,
+		}, card)
+		new("TextLabel", {
+			Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = o.Content or "",
+			TextColor3 = Color3.fromRGB(170, 170, 170), Font = Enum.Font.Gotham, TextSize = 13, TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 2,
+		}, card)
+		local barHolder = new("Frame", { Size = UDim2.new(1, 0, 0, 12), BackgroundTransparency = 1, LayoutOrder = 3 }, card)
+		local bar = new("Frame", { Size = UDim2.new(1, 0, 0, 2), Position = UDim2.fromOffset(0, 6), BackgroundColor3 = color, BorderSizePixel = 0 }, barHolder)
+
+		task.spawn(function()
+			local h, tries = 0, 0
+			repeat
+				task.wait()
+				h = card.AbsoluteSize.Y
+				tries += 1
+			until h > 0 or tries > 30 or not card.Parent
+			if not card.Parent then return end
+			wrapper.Size = UDim2.new(1, 0, 0, h)
+
+			local dismissed = false
+			local function dismiss()
+				if dismissed then return end
+				dismissed = true
+				tw(card, 0.3, { Position = UDim2.fromOffset(300, 0) }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+				task.wait(0.3)
+				local t = tw(wrapper, 0.2, { Size = UDim2.new(1, 0, 0, 0) })
+				t.Completed:Wait()
+				wrapper:Destroy()
+			end
+			card.MouseButton1Click:Connect(dismiss)
+
+			play("Notify")
+			tw(card, 0.45, { Position = UDim2.fromOffset(0, 0) }, Enum.EasingStyle.Back)
+			tw(bar, dur, { Size = UDim2.new(0, 0, 0, 2) }, Enum.EasingStyle.Linear)
+			task.wait(dur)
+			dismiss()
+		end)
+	end
+
+	-- ---------- nền: ảnh / video / thư mục frames ----------
+	local bgToken = 0
+	function Window:SetBackground(cfg)
+		bgToken += 1
+		local token = bgToken
+		bgHolder:ClearAllChildren()
+		bgDim.BackgroundTransparency = 1
+		if not cfg then return end
+		if type(cfg) ~= "table" then cfg = { Source = cfg } end
+		local dim = math.clamp(cfg.Dim or 0.5, 0, 1)
+
+		task.spawn(function()
+			local function show()
+				bgDim.BackgroundTransparency = 1 - dim
+			end
+
+			-- thư mục frames (thay cho GIF)
+			if cfg.Frames then
+				local list = {}
+				if type(cfg.Frames) == "table" then
+					list = cfg.Frames
+				elseif typeof(listfiles) == "function" then
+					local ok, files = pcall(listfiles, cfg.Frames)
+					if ok then
+						local function num(s) return tonumber(s:match("(%d+)%.%w+$")) or 0 end
+						for _, f in ipairs(files) do
+							local e = extOf(f)
+							if e and e ~= "gif" and IMG_EXT[e] then table.insert(list, f) end
+						end
+						table.sort(list, function(a, b)
+							local na, nb = num(a), num(b)
+							if na ~= nb then return na < nb end
+							return a < b
+						end)
+					end
+				end
+				local ids = {}
+				for _, f in ipairs(list) do
+					local id = resolveAsset(f)
+					if id then table.insert(ids, id) end
+				end
+				if token ~= bgToken then return end
+				if #ids == 0 then
+					Window:Notify({ Title = "Background", Content = "Không tìm thấy frame nào trong: " .. tostring(cfg.Frames), Type = "Error" })
+					return
+				end
+				local img = new("ImageLabel", {
+					Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Crop,
+					ImageTransparency = cfg.Transparency or 0, Image = ids[1],
+				}, bgHolder)
+				pcall(function() ContentProvider:PreloadAsync(ids) end)
+				show()
+				local i, fps = 1, math.max(1, cfg.FPS or 12)
+				while gui.Parent and token == bgToken do
+					img.Image = ids[i]
+					i = i % #ids + 1
+					task.wait(1 / fps)
+				end
+				return
+			end
+
+			-- file / url đơn
+			local src = cfg.Source
+			if src == nil then return end
+			local ext = extOf(src)
+			if ext == "gif" then
+				Window:Notify({
+					Title = "Background",
+					Content = "Roblox không đọc được .gif. Hãy đổi sang .webm/.mp4 hoặc dùng Frames = thư mục ảnh.",
+					Type = "Warning", Duration = 6,
+				})
+				return
+			end
+			local id = resolveAsset(src)
+			if token ~= bgToken then return end
+			if not id then
+				Window:Notify({ Title = "Background", Content = "Không tải được: " .. tostring(src), Type = "Error" })
+				return
+			end
+			if ext == "webm" or ext == "mp4" or ext == "ogv" then
+				new("VideoFrame", {
+					Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Video = id,
+					Looped = true, Volume = 0, Playing = true,
+				}, bgHolder)
+			else
+				new("ImageLabel", {
+					Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Image = id,
+					ScaleType = Enum.ScaleType.Crop, ImageTransparency = cfg.Transparency or 0,
+				}, bgHolder)
+			end
+			show()
+		end)
+	end
+
+	-- ---------- config ----------
+	local canFile = typeof(writefile) == "function" and typeof(readfile) == "function"
+	local function path(n) return NAME .. "_" .. (n or "default") .. ".json" end
+
+	function Window:SaveConfig(n)
+		if not canFile then
+			Window:Notify({ Title = "Config", Content = "Executor không hỗ trợ writefile.", Type = "Error" })
+			return false
+		end
+		local ok = pcall(function() writefile(path(n), HttpService:JSONEncode(State)) end)
+		Window:Notify({ Title = "Config", Content = ok and ("Đã lưu: " .. path(n)) or "Lưu thất bại!", Type = ok and "Success" or "Error" })
+		return ok
+	end
+
+	function Window:LoadConfig(n)
+		if not canFile then
+			Window:Notify({ Title = "Config", Content = "Executor không hỗ trợ readfile.", Type = "Error" })
+			return false
+		end
+		local ok, data = pcall(function() return HttpService:JSONDecode(readfile(path(n))) end)
+		if not ok or type(data) ~= "table" then
+			Window:Notify({ Title = "Config", Content = "Không tìm thấy config!", Type = "Warning" })
+			return false
+		end
+		for k, v in pairs(data) do
+			if Objects[k] then Objects[k]:Set(v) end
+		end
+		Window:Notify({ Title = "Config", Content = "Đã tải: " .. path(n), Type = "Success" })
+		return true
+	end
+
+	-- ---------- cột ----------
+	local function column(parent, x, title, blueLine)
+		local col = new("ScrollingFrame", {
+			Size = UDim2.new(0.5, -15, 1, -6), Position = UDim2.new(x, x == 0 and 10 or 5, 0, 0),
+			BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 2, ScrollBarImageColor3 = BLUE,
+			CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		}, parent)
+		new("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, col)
+		local h = new("TextLabel", {
+			Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, Text = title, TextColor3 = Color3.fromRGB(169, 169, 169),
+			Font = FONT, TextSize = 15, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 0,
+		}, col)
+		if blueLine then
+			new("Frame", { Size = UDim2.new(1, 0, 0, 2), Position = UDim2.new(0, 0, 1, -2), BackgroundColor3 = BLUE, BorderSizePixel = 0 }, h)
+		end
+		return col
+	end
+
+	-- ============================================================
+	--  CreateTab
+	-- ============================================================
+	function Window:CreateTab(name)
+		local Tab = {}
+		tabCount += 1
+		tabIndex[name] = tabCount
+
+		local b = new("TextButton", {
+			AutoButtonColor = false, Text = name, Font = FONT, TextSize = 15, TextColor3 = WHITE,
+			BackgroundColor3 = TAB_OFF, Size = UDim2.new(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X,
+			BorderSizePixel = 0, LayoutOrder = tabCount, ZIndex = 2,
+		}, tabList)
+		new("UIPadding", { PaddingLeft = UDim.new(0, 11), PaddingRight = UDim.new(0, 11) }, b)
+		corner(b, 5)
+		local bScale = new("UIScale", { Scale = 1 }, b)
+		tabs[name] = b
+
+		b.MouseEnter:Connect(function()
+			if current ~= name then tw(b, 0.15, { BackgroundColor3 = TAB_OFF_HOVER }) end
+		end)
+		b.MouseLeave:Connect(function()
+			if current ~= name then tw(b, 0.15, { BackgroundColor3 = TAB_OFF }) end
+			tw(bScale, 0.15, { Scale = 1 }, Enum.EasingStyle.Back)
+		end)
+		b.MouseButton1Down:Connect(function() tw(bScale, 0.08, { Scale = 0.93 }) end)
+		b.MouseButton1Up:Connect(function() tw(bScale, 0.18, { Scale = 1 }, Enum.EasingStyle.Back) end)
+		b.MouseButton1Click:Connect(function() selectTab(name) end)
+		b:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+			if current == name then movePill(false) end
+		end)
+
+		local page = new("CanvasGroup", {
+			Name = name, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false, GroupTransparency = 1,
+		}, content)
+		pages[name] = page
+
+		local usedSides = {}
+
+		-- ========================================================
+		--  CreateSection
+		-- ========================================================
+		function Tab:CreateSection(title, side, line)
+			side = side or (usedSides.Left and "Right" or "Left")
+			usedSides[side] = true
+			if line == nil then line = side == "Right" end
+			local col = column(page, side == "Left" and 0 or 0.5, title, line)
+			local Section = {}
+
+			-- ---------- AddToggle ----------
+			function Section:AddToggle(o)
+				local text = o.Name or "Toggle"
+				local key = o.Flag or text
+				local cb = o.Callback
+				State[key] = o.Default and true or false
+
+				local row = new("TextButton", {
+					Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = ROW, AutoButtonColor = false, Text = "",
+					BorderSizePixel = 0, LayoutOrder = nextOrder(col),
+				}, col)
+				corner(row, 3)
+				local label = new("TextLabel", {
+					Size = UDim2.new(1, -44, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1, Text = text,
+					Font = FONT, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+					TextColor3 = DIM,
+				}, row)
+				local box = new("Frame", {
+					Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -33, 0.5, -12), BorderSizePixel = 0,
+					BackgroundColor3 = Color3.fromRGB(38, 38, 38),
+				}, row)
+				corner(box, 4)
+				local mark = new("Frame", {
+					Size = UDim2.fromOffset(24, 24), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+					BackgroundTransparency = 1, Visible = false,
+				}, box)
+				local markScale = new("UIScale", { Scale = 0.3 }, mark)
+				local short = new("Frame", {
+					Size = UDim2.fromOffset(3, 7), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(7.5, 14.5),
+					Rotation = -42, BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0,
+				}, mark)
+				corner(short, 2)
+				local long = new("Frame", {
+					Size = UDim2.fromOffset(3, 14), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(14.5, 12),
+					Rotation = 43, BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0,
+				}, mark)
+				corner(long, 2)
+
+				local function paint(animated)
+					local on = State[key]
+					local goalLabel = on and WHITE or DIM
+					local goalBox = on and BLUE or Color3.fromRGB(38, 38, 38)
+					if animated then
+						tw(label, 0.18, { TextColor3 = goalLabel })
+						tw(box, 0.18, { BackgroundColor3 = goalBox })
+					else
+						label.TextColor3 = goalLabel
+						box.BackgroundColor3 = goalBox
+					end
+					if on then
+						mark.Visible = true
+						if animated then
+							markScale.Scale = 0.3
+							tw(markScale, 0.28, { Scale = 1 }, Enum.EasingStyle.Back)
+						else
+							markScale.Scale = 1
+						end
+					else
+						if animated then
+							tw(markScale, 0.15, { Scale = 0.3 })
+							task.delay(0.15, function()
+								if not State[key] then mark.Visible = false end
+							end)
+						else
+							mark.Visible = false
+						end
+					end
+				end
+				paint(false)
+
+				row.MouseEnter:Connect(function() tw(row, 0.15, { BackgroundColor3 = ROW_HOVER }) end)
+				row.MouseLeave:Connect(function() tw(row, 0.15, { BackgroundColor3 = ROW }) end)
+				row.MouseButton1Down:Connect(function() tw(box, 0.08, { Size = UDim2.fromOffset(20, 20), Position = UDim2.new(1, -31, 0.5, -10) }) end)
+				local function release() tw(box, 0.15, { Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -33, 0.5, -12) }, Enum.EasingStyle.Back) end
+				row.MouseButton1Up:Connect(release)
+				row.MouseLeave:Connect(release)
+
+				local obj = {}
+				function obj:Set(v, silent)
+					State[key] = v and true or false
+					paint(true)
+					if not silent and cb then task.spawn(cb, State[key]) end
+				end
+				function obj:Get() return State[key] end
+				row.MouseButton1Click:Connect(function()
+					obj:Set(not State[key])
+					play(State[key] and "Toggle" or "ToggleOff")
+				end)
+
+				Objects[key] = obj
+				table.insert(searchable, { row = row, name = text })
+				return obj
+			end
+
+			-- ---------- AddDropdown ----------
+			function Section:AddDropdown(o)
+				local text = o.Name or "Dropdown"
+				local base = text:match("^(.-:)") or text
+				local key = o.Flag or base
+				local cb = o.Callback
+				local options = o.Options or {}
+
+				local wrapper = new("Frame", {
+					Size = UDim2.new(1, 0, 0, 42), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+					BorderSizePixel = 0, LayoutOrder = nextOrder(col),
+				}, col)
+				new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, wrapper)
+
+				local row = new("TextButton", {
+					Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = Color3.fromRGB(46, 46, 46), AutoButtonColor = false,
+					Text = "", BorderSizePixel = 0, LayoutOrder = 1,
+				}, wrapper)
+				corner(row, 3)
+				new("UIStroke", { Color = Color3.fromRGB(58, 58, 58), ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, row)
+				local label = new("TextLabel", {
+					Size = UDim2.new(1, -34, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1, Text = base,
+					TextColor3 = WHITE, Font = FONT, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+				}, row)
+				local arr = new("TextLabel", {
+					Size = UDim2.fromOffset(20, 42), Position = UDim2.new(1, -26, 0, 0), BackgroundTransparency = 1,
+					Text = "▼", TextColor3 = WHITE, TextSize = 12, Font = FONT,
+				}, row)
+
+				local list = new("Frame", {
+					Size = UDim2.new(1, 0, 0, 0), BackgroundColor3 = Color3.fromRGB(36, 36, 36), BorderSizePixel = 0,
+					ClipsDescendants = true, Visible = false, LayoutOrder = 2,
+				}, wrapper)
+				corner(list, 3)
+				new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, list)
+
+				local open = false
+				local btns = {}
+				local obj = {}
+
+				local function setOpen(v)
+					open = v
+					tw(arr, 0.2, { Rotation = v and 180 or 0 })
+					if v then
+						list.Visible = true
+						tw(list, 0.22, { Size = UDim2.new(1, 0, 0, #options * 30) })
+					else
+						local t = tw(list, 0.18, { Size = UDim2.new(1, 0, 0, 0) })
+						t.Completed:Connect(function()
+							if not open then list.Visible = false end
+						end)
+					end
+				end
+
+				function obj:Set(opt, silent)
+					label.Text = base .. " " .. tostring(opt)
+					State[key] = opt
+					for oo, bb in pairs(btns) do
+						tw(bb, 0.15, { TextColor3 = oo == opt and WHITE or DIM })
+					end
+					if not silent and cb then task.spawn(cb, opt) end
+				end
+				function obj:Get() return State[key] end
+
+				local function build()
+					for _, bb in pairs(btns) do bb:Destroy() end
+					btns = {}
+					for i, opt in ipairs(options) do
+						local bb = new("TextButton", {
+							Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = Color3.fromRGB(36, 36, 36), BorderSizePixel = 0,
+							AutoButtonColor = false, Text = tostring(opt), TextColor3 = State[key] == opt and WHITE or DIM,
+							Font = FONT, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = i,
+						}, list)
+						new("UIPadding", { PaddingLeft = UDim.new(0, 10) }, bb)
+						btns[opt] = bb
+						bb.MouseEnter:Connect(function() tw(bb, 0.12, { BackgroundColor3 = Color3.fromRGB(52, 52, 52) }) end)
+						bb.MouseLeave:Connect(function() tw(bb, 0.12, { BackgroundColor3 = Color3.fromRGB(36, 36, 36) }) end)
+						bb.MouseButton1Click:Connect(function()
+							play("Click")
+							obj:Set(opt)
+							setOpen(false)
+						end)
+					end
+					if open then list.Size = UDim2.new(1, 0, 0, #options * 30) end
+				end
+
+				function obj:Refresh(newOptions)
+					options = newOptions or {}
+					if State[key] ~= nil and not table.find(options, State[key]) then
+						State[key] = nil
+						label.Text = base
+					end
+					build()
+				end
+
+				build()
+				if o.Default ~= nil then obj:Set(o.Default, true) end
+
+				row.MouseEnter:Connect(function() tw(row, 0.15, { BackgroundColor3 = Color3.fromRGB(58, 58, 58) }) end)
+				row.MouseLeave:Connect(function() tw(row, 0.15, { BackgroundColor3 = Color3.fromRGB(46, 46, 46) }) end)
+				row.MouseButton1Click:Connect(function()
+					play("Dropdown")
+					setOpen(not open)
+				end)
+
+				Objects[key] = obj
+				table.insert(searchable, { row = wrapper, name = text })
+				return obj
+			end
+
+			-- ---------- AddButton ----------
+			function Section:AddButton(o)
+				local text = o.Name or "Button"
+				local cb = o.Callback
+				local b = new("TextButton", {
+					Size = UDim2.new(1, 0, 0, 22), BackgroundColor3 = BLUE, Text = text, TextColor3 = WHITE,
+					Font = FONT, TextSize = 13, BorderSizePixel = 0, AutoButtonColor = false, LayoutOrder = nextOrder(col),
+				}, col)
+				corner(b, 2)
+				b.MouseEnter:Connect(function() tw(b, 0.15, { BackgroundColor3 = lighten(BLUE) }) end)
+				b.MouseLeave:Connect(function() tw(b, 0.15, { BackgroundColor3 = BLUE }) end)
+				b.MouseButton1Down:Connect(function() tw(b, 0.08, { BackgroundColor3 = darken(BLUE), TextSize = 12 }) end)
+				b.MouseButton1Up:Connect(function() tw(b, 0.15, { BackgroundColor3 = lighten(BLUE), TextSize = 13 }, Enum.EasingStyle.Back) end)
+				b.MouseButton1Click:Connect(function()
+					play("Click")
+					if cb then task.spawn(cb) end
+				end)
+				table.insert(searchable, { row = b, name = text })
+				return { Instance = b }
+			end
+
+			-- ---------- AddSlider ----------
+			function Section:AddSlider(o)
+				local text = o.Name or "Slider"
+				local key = o.Flag or text
+				local min, max = o.Min or 0, o.Max or 100
+				local default = o.Default or min
+				local cb = o.Callback
+
+				local box = new("Frame", { Size = UDim2.new(1, 0, 0, 60), BackgroundColor3 = ROW, BorderSizePixel = 0, LayoutOrder = nextOrder(col) }, col)
+				corner(box, 3)
+				local lbl = new("TextLabel", { Size = UDim2.new(1, -16, 0, 22), Position = UDim2.fromOffset(10, 6), BackgroundTransparency = 1,
+					Text = text .. " : " .. default, TextColor3 = WHITE, Font = FONT, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left }, box)
+				local val = new("TextLabel", { Size = UDim2.new(1, -16, 0, 22), Position = UDim2.fromOffset(0, 6), BackgroundTransparency = 1,
+					Text = tostring(default), TextColor3 = WHITE, Font = FONT, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Right }, box)
+				local track = new("Frame", { Size = UDim2.new(1, -24, 0, 6), Position = UDim2.new(0, 12, 0, 42), BackgroundColor3 = Color3.fromRGB(70, 70, 70), BorderSizePixel = 0 }, box)
+				corner(track, 2)
+				local fill = new("Frame", { Size = UDim2.new((default - min) / (max - min), 0, 1, 0), BackgroundColor3 = BLUE, BorderSizePixel = 0 }, track)
+				corner(fill, 2)
+				local knob = new("Frame", { Size = UDim2.fromOffset(14, 14), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, 0, 0.5, 0), BackgroundColor3 = BLUE, BorderSizePixel = 0 }, fill)
+				corner(knob, 7)
+				State[key] = default
+
+				local obj = {}
+				local lastTick = 0
+				local function apply(v, silent, user)
+					v = math.clamp(math.floor(v + 0.5), min, max)
+					fill.Size = UDim2.new((v - min) / (max - min), 0, 1, 0)
+					lbl.Text = text .. " : " .. v
+					val.Text = tostring(v)
+					if State[key] ~= v then
+						State[key] = v
+						if user and os.clock() - lastTick > 0.04 then
+							lastTick = os.clock()
+							play("Slider")
+						end
+						if not silent and cb then task.spawn(cb, v) end
+					end
+				end
+				function obj:Set(v, silent) apply(v, silent) end
+				function obj:Get() return State[key] end
+
+				local dragging = false
+				local function setFromX(x)
+					local a = math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+					apply(min + (max - min) * a, false, true)
+				end
+				local function grow(big)
+					tw(knob, 0.12, { Size = big and UDim2.fromOffset(18, 18) or UDim2.fromOffset(14, 14) })
+					tw(track, 0.12, { Size = UDim2.new(1, -24, 0, big and 8 or 6), Position = UDim2.new(0, 12, 0, big and 41 or 42) })
+				end
+				box.MouseEnter:Connect(function() tw(box, 0.15, { BackgroundColor3 = ROW_HOVER }) end)
+				box.MouseLeave:Connect(function() tw(box, 0.15, { BackgroundColor3 = ROW }) end)
+				box.InputBegan:Connect(function(i)
+					if isPress(i) then
+						dragging = true
+						grow(true)
+						setFromX(i.Position.X)
+					end
+				end)
+				bind(UIS.InputChanged, function(i)
+					if dragging and isMove(i) then setFromX(i.Position.X) end
+				end)
+				bind(UIS.InputEnded, function(i)
+					if isPress(i) and dragging then
+						dragging = false
+						grow(false)
+					end
+				end)
+
+				Objects[key] = obj
+				table.insert(searchable, { row = box, name = text })
+				return obj
+			end
+
+			-- ---------- AddTextbox ----------
+			function Section:AddTextbox(o)
+				local text = o.Name or "Textbox"
+				local key = o.Flag or text
+				local cb = o.Callback
+				State[key] = o.Default or ""
+
+				local row = new("Frame", { Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = ROW, BorderSizePixel = 0, LayoutOrder = nextOrder(col) }, col)
+				corner(row, 3)
+				new("TextLabel", {
+					Size = UDim2.new(0.5, -10, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1, Text = text,
+					TextColor3 = WHITE, Font = FONT, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+				}, row)
+				local holder = new("Frame", {
+					Size = UDim2.new(0.5, -8, 0, 26), Position = UDim2.new(0.5, 0, 0.5, -13), BackgroundColor3 = Color3.fromRGB(30, 30, 30),
+				}, row)
+				corner(holder, 4)
+				local stroke = new("UIStroke", { Color = Color3.fromRGB(61, 61, 61), ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, holder)
+				local tb = new("TextBox", {
+					Size = UDim2.new(1, -12, 1, 0), Position = UDim2.fromOffset(6, 0), BackgroundTransparency = 1,
+					Text = tostring(State[key]), PlaceholderText = o.Placeholder or "...", PlaceholderColor3 = DIM,
+					TextColor3 = WHITE, Font = FONT, TextSize = 12, ClearTextOnFocus = false, TextTruncate = Enum.TextTruncate.AtEnd,
+				}, holder)
+
+				local obj = {}
+				function obj:Set(v, silent)
+					if o.Numeric then v = tonumber(v) or 0 end
+					State[key] = v
+					tb.Text = tostring(v)
+					if not silent and cb then task.spawn(cb, v) end
+				end
+				function obj:Get() return State[key] end
+
+				tb.Focused:Connect(function()
+					play("Click")
+					tw(stroke, 0.2, { Color = BLUE })
+				end)
+				tb.FocusLost:Connect(function()
+					tw(stroke, 0.2, { Color = Color3.fromRGB(61, 61, 61) })
+					obj:Set(tb.Text)
+				end)
+
+				Objects[key] = obj
+				table.insert(searchable, { row = row, name = text })
+				return obj
+			end
+
+			-- ---------- AddKeybind ----------
+			function Section:AddKeybind(o)
+				local text = o.Name or "Keybind"
+				local key = o.Flag or text
+				local cb = o.Callback
+				local def = o.Default or Enum.KeyCode.F
+				State[key] = typeof(def) == "EnumItem" and def.Name or tostring(def)
+
+				local row = new("Frame", { Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = ROW, BorderSizePixel = 0, LayoutOrder = nextOrder(col) }, col)
+				corner(row, 3)
+				new("TextLabel", {
+					Size = UDim2.new(1, -90, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1, Text = text,
+					TextColor3 = WHITE, Font = FONT, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+				}, row)
+				local kb = new("TextButton", {
+					AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 24), AnchorPoint = Vector2.new(1, 0.5),
+					Position = UDim2.new(1, -9, 0.5, 0), BackgroundColor3 = Color3.fromRGB(30, 30, 30), AutoButtonColor = false,
+					Text = State[key], TextColor3 = BLUE, Font = FONT, TextSize = 12,
+				}, row)
+				new("UIPadding", { PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9) }, kb)
+				corner(kb, 4)
+				local kStroke = new("UIStroke", { Color = Color3.fromRGB(61, 61, 61), ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, kb)
+
+				local waiting = false
+				local obj = {}
+				function obj:Set(v)
+					State[key] = typeof(v) == "EnumItem" and v.Name or tostring(v)
+					kb.Text = State[key]
+				end
+				function obj:Get() return State[key] end
+
+				kb.MouseButton1Click:Connect(function()
+					play("Click")
+					waiting, binding = true, true
+					kb.Text = "..."
+					tw(kStroke, 0.15, { Color = BLUE })
+				end)
+				bind(UIS.InputBegan, function(i, gp)
+					if waiting then
+						if i.UserInputType == Enum.UserInputType.Keyboard then
+							task.defer(function() waiting, binding = false, false end)
+							tw(kStroke, 0.15, { Color = Color3.fromRGB(61, 61, 61) })
+							if i.KeyCode == Enum.KeyCode.Escape then
+								kb.Text = State[key]
+							else
+								obj:Set(i.KeyCode)
+								play("Toggle")
+							end
+						end
+						return
+					end
+					if not gp and i.KeyCode.Name == State[key] and cb then
+						task.spawn(cb)
+					end
+				end)
+
+				Objects[key] = obj
+				table.insert(searchable, { row = row, name = text })
+				return obj
+			end
+
+			-- ---------- AddLabel ----------
+			function Section:AddLabel(t)
+				local l = new("TextLabel", {
+					Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+					Text = t or "", TextColor3 = Color3.fromRGB(150, 150, 150), Font = Enum.Font.Gotham, TextSize = 13,
+					TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrder(col),
+				}, col)
+				new("UIPadding", { PaddingLeft = UDim.new(0, 4) }, l)
+				return { Instance = l, Set = function(_, v) l.Text = v end }
+			end
+
+			return Section
+		end
+
+		if not current then
+			selectTab(name, true)
+			-- đợi layout xong rồi đặt viên thuốc đúng chỗ
+			task.delay(0.1, function() movePill(false) end)
+		end
+		return Tab
+	end
+
+	-- animation mở menu
+	logo.Rotation = -120
+	tw(logo, 0.6, { Rotation = 0 }, Enum.EasingStyle.Back)
+	tw(outerScale, 0.4, { Scale = 1 }, Enum.EasingStyle.Back)
+	tw(outer, 0.3, { GroupTransparency = 0 })
+	play("Open")
+
+	if opts.Background then Window:SetBackground(opts.Background) end
+
+	return Window
+end
+
+return Library
